@@ -41,6 +41,28 @@ public:
     }
 
     /*
+      Set a position target as a metre offset relative to the current
+      location, expressed in NED earth-frame (north, east, down).
+      Optional yaw_rad targets a heading (NaN to leave heading uncommanded).
+      Vehicle implementations should treat this as a set-and-forget waypoint
+      command: companion may resend at low rate, no continuous stream needed.
+     */
+    virtual bool set_position_NED_offset(const Vector3f &offset_ned_m, float yaw_rad) WARN_IF_UNUSED {
+        return false;
+    }
+
+    /*
+      Set a position target as a metre offset relative to the current
+      location, expressed in body frame (forward, right, down).
+      Implementations rotate the (x, y) components into NED using the
+      current vehicle heading before generating the waypoint.
+      Optional yaw_rad targets a heading (NaN to leave heading uncommanded).
+     */
+    virtual bool set_position_BODY_offset(const Vector3f &offset_body_m, float yaw_rad) WARN_IF_UNUSED {
+        return false;
+    }
+
+    /*
         Arm the vehicle
     */
     virtual bool arm(AP_Arming::Method method, bool do_arming_checks) WARN_IF_UNUSED;

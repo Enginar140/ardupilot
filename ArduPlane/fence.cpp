@@ -105,10 +105,20 @@ void Plane::fence_check()
     }
 
     if (fence_breaches.new_breaches) {
-        fence.print_fence_message("breached", fence_breaches.new_breaches);
+        // FORK NOTE (feature/local-control):
+        //   REPORT_ONLY explicitly means "no recovery action". The vanilla
+        //   firmware still emits a "Circle fence breached" STATUSTEXT every
+        //   time the backup-fence trips (~every 100 m of outward drift),
+        //   which floods companion logs even though the operator chose
+        //   silent reporting. Breach state remains visible via
+        //   MSG_FENCE_STATUS and the dataflash error log, so suppress the
+        //   recurring text spam in REPORT_ONLY mode only.
+        const auto fence_act = fence.get_action();
+        if (fence_act != AC_Fence::Action::REPORT_ONLY) {
+            fence.print_fence_message("breached", fence_breaches.new_breaches);
+        }
 
         // if the user wants some kind of response and motors are armed
-        const auto fence_act = fence.get_action();
         switch (fence_act) {
         case AC_Fence::Action::REPORT_ONLY:
             break;

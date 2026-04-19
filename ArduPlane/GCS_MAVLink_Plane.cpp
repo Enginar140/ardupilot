@@ -1078,6 +1078,26 @@ void GCS_MAVLINK_Plane::handle_set_attitude_target(const mavlink_message_t &msg)
         }
     }
 
+/*
+  handle SET_POSITION_TARGET_LOCAL_NED for plane.
+
+  Local-control fork extension (feature/local-control):
+  Companion sends low-rate, set-and-forget position offset commands. The
+  firmware converts the offset into a synthetic Location (lat/lng/alt) and
+  hands it to the existing GUIDED waypoint machinery, so L1+TECS, fence,
+  bank limit and stall prevention all remain active.
+
+  Supported coordinate frames:
+    MAV_FRAME_BODY_OFFSET_NED / MAV_FRAME_BODY_NED
+        (x, y, z) = (forward, right, down) metres relative to current heading.
+        Rotated to NED via current AHRS yaw before offsetting.
+    MAV_FRAME_LOCAL_OFFSET_NED / MAV_FRAME_LOCAL_NED
+        (x, y, z) = (north, east, down) metres relative to current location.
+
+  Velocity, acceleration, and yaw_rate fields are intentionally ignored in
+  this phase (only position + optional yaw are honoured). Set-and-forget
+  semantics: companion may resend at 1-5 Hz, no continuous stream required.
+*/
 void GCS_MAVLINK_Plane::handle_set_position_target_local_ned(const mavlink_message_t &msg)
     {
         // decode packet
@@ -1089,15 +1109,95 @@ void GCS_MAVLINK_Plane::handle_set_position_target_local_ned(const mavlink_messa
             return;
         }
 
-        // only local moves for now
-        if (packet.coordinate_frame != MAV_FRAME_LOCAL_OFFSET_NED) {
+        // mask uses 1-bits for IGNORE; if all position bits are ignored,
+        // the message has nothing for us to do.
+        const bool x_ignore = (packet.type_mask & POSITION_TARGET_TYPEMASK_X_IGNORE);
+        const bool y_ignore = (packet.type_mask & POSITION_TARGET_TYPEMASK_Y_IGNORE);
+        const bool z_ignore = (packet.type_mask & POSITION_TARGET_TYPEMASK_Z_IGNORE);
+        if (x_ignore && y_ignore && z_ignore) {
             return;
         }
 
-        // just do altitude for now
-        plane.next_WP_loc.alt += -packet.z*100.0;
-        gcs().send_text(MAV_SEVERITY_INFO, "Change alt to %.1f",
-                        (double)((plane.next_WP_loc.alt - plane.home.alt)*0.01));
+        // ignored-axis values are forced to zero so a partial command (eg.
+        // altitude-only) keeps the missing axes at the current location.
+        const float pkt_x = x_ignore ? 0.0f : packet.x;
+        const float pkt_y = y_ignore ? 0.0f : packet.y;
+        const float pkt_z = z_ignore ? 0.0f : packet.z;
+
+        // resolve coordinate frame into a north/east/down offset in metres
+        float off_n, off_e, off_d;
+        switch (packet.coordinate_frame) {
+        case MAV_FRAME_BODY_OFFSET_NED:
+        case MAV_FRAME_BODY_NED: {
+            // body frame: x=forward, y=right, z=down. Rotate (x,y) into
+            // local NED using current heading.
+            const float yaw_rad = plane.ahrs.get_yaw_rad();
+            const float cy = cosf(yaw_rad);
+            const float sy = sinf(yaw_rad);
+            off_n = cy * pkt_x - sy * pkt_y;
+            off_e = sy * pkt_x + cy * pkt_y;
+            off_d = pkt_z;
+            break;
+        }
+        case MAV_FRAME_LOCAL_OFFSET_NED:
+        case MAV_FRAME_LOCAL_NED:
+            off_n = pkt_x;
+            off_e = pkt_y;
+            off_d = pkt_z;
+            break;
+        default:
+            gcs().send_text(MAV_SEVERITY_WARNING,
+                            "LOCAL_NED: unsupported frame %u",
+                            (unsigned)packet.coordinate_frame);
+            return;
+        }
+
+        // build the synthetic waypoint relative to the current location
+        Location target_loc = plane.current_loc;
+        target_loc.offset(Vector3p{(ftype)off_n, (ftype)off_e, (ftype)off_d});
+
+#if AP_FENCE_ENABLED
+        // reject destination if outside the fence (matches DO_REPOSITION behaviour)
+        if (!plane.fence.check_destination_within_fence(target_loc)) {
+            LOGGER_WRITE_ERROR(LogErrorSubsystem::NAVIGATION, LogErrorCode::DEST_OUTSIDE_FENCE);
+            gcs().send_text(MAV_SEVERITY_WARNING, "LOCAL_NED: target outside fence");
+            return;
+        }
+#endif
+
+        plane.set_guided_WP(target_loc);
+
+#if AP_PLANE_OFFBOARD_GUIDED_SLEW_ENABLED
+        // Optional yaw target -> route through existing GUIDED_CHANGE_HEADING
+        // slew. When yaw is *not* provided we explicitly clear any previously
+        // active heading slew so the new waypoint is followed cleanly,
+        // matching the behaviour of MAV_CMD_DO_REPOSITION (which also resets
+        // target_heading_type to GUIDED_HEADING_NONE on each new waypoint).
+        // Without this clear, a stale yaw target from an earlier message
+        // would continue to override nav_roll_cd in ModeGuided::update().
+        if (!(packet.type_mask & POSITION_TARGET_TYPEMASK_YAW_IGNORE)) {
+            // Pick a turn-aggressiveness that matches the airframe's roll
+            // envelope. The slew controller converts this lateral
+            // acceleration limit into a bank-angle cap via
+            //     bank_limit = atan(accel / g)
+            // (see ModeGuided::update). Using ROLL_LIMIT_DEG keeps the slew
+            // honest with the rest of the autopilot's roll envelope and
+            // avoids the silent "can barely turn" failure mode that comes
+            // from leaving accel_limit at radians(10) (~0.175 m/s^2 -> 1
+            // degree of bank). The existing MIN(..., roll_limit_cd) clamp
+            // inside ModeGuided keeps us within whatever the operator
+            // configured.
+            const float roll_limit_rad = radians(plane.roll_limit_cd * 0.01f);
+            plane.guided_state.target_heading             = packet.yaw;  // radians
+            plane.guided_state.target_heading_type        = GUIDED_HEADING_HEADING;
+            plane.guided_state.target_heading_accel_limit = GRAVITY_MSS * tanf(roll_limit_rad);
+            plane.guided_state.target_heading_time_ms     = AP_HAL::millis();
+            plane.guided_state.target_heading_limit       = false;
+            plane.g2.guidedHeading.reset_I();
+        } else {
+            plane.guided_state.target_heading_type = GUIDED_HEADING_NONE;
+        }
+#endif
     }
 
 void GCS_MAVLINK_Plane::handle_set_position_target_global_int(const mavlink_message_t &msg)

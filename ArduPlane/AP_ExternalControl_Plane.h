@@ -22,6 +22,20 @@ public:
     */
     bool set_airspeed(const float airspeed) override WARN_IF_UNUSED;
 
+    /*
+        Local-control fork: position offset in earth-frame NED (metres).
+        Generates a synthetic Location from current_loc + offset and forwards
+        it to GUIDED. Optional yaw_rad triggers GUIDED_CHANGE_HEADING slew.
+    */
+    bool set_position_NED_offset(const Vector3f &offset_ned_m, float yaw_rad) override WARN_IF_UNUSED;
+
+    /*
+        Local-control fork: position offset in body frame (forward, right, down).
+        Rotates the horizontal component into NED via current AHRS yaw, then
+        forwards to set_position_NED_offset.
+    */
+    bool set_position_BODY_offset(const Vector3f &offset_body_m, float yaw_rad) override WARN_IF_UNUSED;
+
 };
 
 #endif // AP_EXTERNAL_CONTROL_ENABLED
